@@ -26,10 +26,8 @@ export WANDB_MODE=online
 export WANDB_ENTITY=your_entity
 export WANDB_PROJECT=animalclap
 
-# Text mode for ablations (leave empty for default bioclio templates)
-# Options: "" | "tax_perm_order" | "tax_bow" | "tax_struct" | "tax_struct_rand"
-export TEXT_MODE=""
-export TAX_PAYLOAD="tax"   # used with tax_perm_order: "tax" | "tax+com" | "mix"
+# To reproduce the ablation (randomized taxonomy order):
+# export TEXT_MODE=tax_perm_order
 
 torchrun --nnodes=1 --nproc_per_node=8 \
   --rdzv_backend=c10d --rdzv_endpoint=127.0.0.1:29400 \

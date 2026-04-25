@@ -18,7 +18,6 @@ Usage:
 import os
 import argparse
 import random
-import hashlib
 from pathlib import Path
 from datetime import timedelta
 from time import perf_counter as now
@@ -136,39 +135,19 @@ class AnimalDataset(Dataset):
         self.split       = split
         self.n_samples   = int(self.SAMPLE_RATE * self.CLIP_LEN)
 
-        # Text mode (ablation experiments, configured via env vars)
-        self.text_mode:   str            = os.getenv("TEXT_MODE", "").strip()
-        self.tax_payload: str            = os.getenv("TAX_PAYLOAD", "tax").strip()
-        self.mix_p:       float          = float(os.getenv("MIX_P", "0.5"))
-        self.shuffle_seed: Optional[int] = (
-            int(os.getenv("SHUFFLE_SEED")) if os.getenv("SHUFFLE_SEED") else None
-        )
         self.ranks = ["class", "order", "family", "genus", "scientific_name"]
         self._order_perm: Optional[List[int]] = None
-        self.len_target:  Optional[int]       = None
-        self.pad_token = "unknown"
-        self.word_map:    dict                = {}
 
-        if self.text_mode == "tax_perm_order":
-            rng = random.Random(self.shuffle_seed or 0)
+        # Ablation: randomize taxonomy order (TEXT_MODE=tax_perm_order)
+        if os.getenv("TEXT_MODE", "").strip() == "tax_perm_order":
+            seed = int(os.getenv("SHUFFLE_SEED")) if os.getenv("SHUFFLE_SEED") else 0
+            rng  = random.Random(seed)
             self._order_perm = list(range(5))
             rng.shuffle(self._order_perm)
             if dist.is_initialized():
                 obj = [self._order_perm]
                 dist.broadcast_object_list(obj, src=0)
                 self._order_perm = obj[0]
-
-        if self.text_mode in ("tax_struct", "tax_struct_rand"):
-            if (not dist.is_initialized()) or dist.get_rank() == 0:
-                sample_n = min(len(self.df), 5000)
-                df_s = self.df.sample(n=sample_n, random_state=0) if len(self.df) > sample_n else self.df
-                lens = [len(self._make_tax_struct_string_raw(r).split()) for _, r in df_s.iterrows()]
-                med  = int(np.median(np.array(lens))) if lens else 24
-                self.len_target = max(med, 1)
-            if dist.is_initialized():
-                obj = [self.len_target or 24]
-                dist.broadcast_object_list(obj, src=0)
-                self.len_target = int(obj[0])
 
     # ---- text helpers ----
     def _nz(self, x): return (x or "").strip() or "unknown"
@@ -181,40 +160,6 @@ class AnimalDataset(Dataset):
 
     def _make_tax_string(self, row) -> str:
         return " ".join(x for x in self._row_tax_nodes(row) if x)
-
-    def _make_tax_bow_string(self, row) -> str:
-        return " ".join(sorted(x for x in self._row_tax_nodes(row) if x))
-
-    def _make_tax_struct_string_raw(self, row) -> str:
-        nodes = self._row_tax_nodes(row)
-        com   = self._nz(row.get("common_name", ""))
-        return " ".join(nodes + [com])
-
-    def _normalize_len(self, s: str) -> str:
-        if not self.len_target:
-            return s
-        words = s.split()
-        if len(words) >= self.len_target:
-            return s
-        return s + " " + " ".join([self.pad_token] * (self.len_target - len(words)))
-
-    def _pseudo_for_word(self, word: str) -> str:
-        if word in self.word_map:
-            return self.word_map[word]
-        h    = hashlib.md5((word.strip().lower() + f"#{self.shuffle_seed or 0}").encode()).hexdigest()
-        rng  = random.Random(int(h[:8], 16))
-        syll = ["ka","to","ra","mi","no","lu","pe","si","vo","ne","ri","su","la","ti","mo"]
-        w    = ""
-        while len(w) < max(3, len(word)):
-            w += rng.choice(syll)
-        self.word_map[word] = w[:max(3, len(word))]
-        return self.word_map[word]
-
-    def _make_tax_struct_string(self, row) -> str:
-        s = self._make_tax_struct_string_raw(row)
-        if self.text_mode == "tax_struct_rand":
-            s = " ".join(self._pseudo_for_word(x) for x in s.split())
-        return self._normalize_len(s)
 
     def _bioclio_text(self, row) -> str:
         sci = self._nz(row.get("scientific_name", ""))
@@ -281,20 +226,8 @@ class AnimalDataset(Dataset):
         if self.split != "train":
             return audio, com
 
-        if self.text_mode == "tax_perm_order":
-            tax = self._make_tax_string(row)
-            if self.tax_payload == "tax+com":
-                text = f"{tax} {com}"
-            elif self.tax_payload == "mix":
-                h = hashlib.md5(f"{self.shuffle_seed or 0}:{idx}".encode()).hexdigest()
-                u = (int(h[:8], 16) % 10_000) / 10_000.0
-                text = tax if u < self.mix_p else com
-            else:
-                text = tax
-        elif self.text_mode == "tax_bow":
-            text = self._make_tax_bow_string(row)
-        elif self.text_mode in ("tax_struct", "tax_struct_rand"):
-            text = self._make_tax_struct_string(row)
+        if self._order_perm is not None:
+            text = self._make_tax_string(row)
         else:
             text = self._bioclio_text(row)
 
